@@ -9,3 +9,4 @@
 - Node.js 使用 `nodejs.org` 的固定发行包，Codex 和 npm 使用 `/usr/local/bin/node`。手动升级时，在 Dockerfile 中同时更新版本号和各架构的官方 SHA-256 校验值。
 - noVNC 使用上游的静态网页，入口在 `/usr/share/novnc`。Debian 的 Python `websockify` 负责 HTTP 和 WebSocket 转发。
 - 镜像安装 `codex.version` 记录的 Codex CLI 版本。npm 稳定版更新时，定时任务会更新版本文件并重建同一个 `latest`。Unraid 容器更新镜像后即可使用新版 CLI，登录和会话数据保存在挂载的 home 目录。
+- Google Colab CLI 安装在 `/opt/colab-cli` 的独立 Python 虚拟环境中，命令为 `colab`。构建时运行 `colab version` 验证安装。

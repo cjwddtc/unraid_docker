@@ -140,6 +140,15 @@ python3 -c "from bs4 import BeautifulSoup; assert BeautifulSoup('<p>subtitle</p>
 python3 -c "from pydantic_ai import Agent, ModelRetry, ToolOutput; from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel; from pydantic_ai.providers.openai import OpenAIProvider; from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider"
 python3 -c "import yaml; from openai import APIConnectionError, APIStatusError, AsyncOpenAI; client = AsyncOpenAI(api_key='build-check'); assert callable(client.responses.create); assert yaml.safe_load('enabled: true')['enabled'] is True"
 EOF
+
+RUN <<'EOF' bash
+set -e
+python3 -m venv /opt/colab-cli
+/opt/colab-cli/bin/python -m pip install --no-cache-dir google-colab-cli==0.8.0
+ln -s /opt/colab-cli/bin/colab /usr/local/bin/colab
+colab version
+EOF
+
 RUN <<EOF
 set -e
 sed -i "s#${DEBIAN_MIRROR}#${RUNTIME_DEBIAN_MIRROR}#g" /etc/apt/sources.list.d/debian.sources
