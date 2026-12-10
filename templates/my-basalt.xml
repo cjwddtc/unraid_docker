@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>basalt</Name>
+  <Repository>cjwddtc/basalt:latest</Repository>
+  <Registry>https://hub.docker.com/r/cjwddtc/basalt</Registry>
+  <Network>host</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/jesdga95/basalt/issues</Support>
+  <Project>https://github.com/jesdga95/basalt</Project>
+  <Overview>Basalt local inference server (CUDA 13, Blackwell sm_120) built from jesdga95/basalt with Batched ViT + 3600 max_frames patches and multi-model switching via /data/basalt_config.json.</Overview>
+  <Category>AI: Tools:</Category>
+  <WebUI>http://[IP]:18089/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/cjwddtc/unraid_docker/main/templates/my-basalt.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/jesdga95/basalt/main/docs/assets/basalt-format.png</Icon>
+  <ExtraParams>--gpus all --tmpfs /tmp:rw,size=8g --ipc=host</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>NVIDIA Driver (R580+) + NVIDIA Container Runtime</Requires>
+  <Config Name="Data / Config" Target="/data" Default="/mnt/cache/appdata/basalt" Mode="rw" Description="Holds basalt_config.json and engine cache/logs" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/basalt</Config>
+  <Config Name="Models" Target="/models" Default="/mnt/user/fast/qwen4-basalt/models" Mode="ro" Description="Directory containing .basalt model packs" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/fast/qwen4-basalt/models</Config>
+  <Config Name="Control Vectors" Target="/cvec" Default="/mnt/user/fast/qwen4-basalt/cvec" Mode="ro" Description="Directory containing .gguf control vectors" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/fast/qwen4-basalt/cvec</Config>
+  <Config Name="AI Mark Media" Target="/mnt/user/fast/ai_mark" Default="/mnt/user/fast/ai_mark" Mode="rw" Description="Optional local media path access" Type="Path" Display="advanced" Required="false" Mask="false">/mnt/user/fast/ai_mark</Config>
+</Container>

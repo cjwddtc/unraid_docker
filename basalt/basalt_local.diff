@@ -1,0 +1,312 @@
+diff --git a/include/basalt/vision/encoder_cuda.hpp b/include/basalt/vision/encoder_cuda.hpp
+index 61fd754d8..c831c7d3b 100644
+--- a/include/basalt/vision/encoder_cuda.hpp
++++ b/include/basalt/vision/encoder_cuda.hpp
+@@ -38,6 +38,9 @@ public:
+     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
+     /// and are for parity runs only.
+     bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {});
++    /// Batched video-group encoder: `batch` consecutive 1536-wide video groups of the same `canvas` (batch * n <= nmax).
++    /// Outputs `batch * (n / 4) * proj` floats in group-major order.
++    bool encode_batch(const float* patches, int batch, Size canvas, std::vector<float>& out);
+     /// A tower that reads the picture itself: the picture's bytes go to the device, which cuts the patch rows. The
+     /// class-token tower as CpuEncoder::encode_padded (the picture padded to whole cells); the pooled tower takes a picture
+     /// of whole cells of k x k patches and gives a row per cell, the cells in raster order.
+diff --git a/include/basalt/vision/video.hpp b/include/basalt/vision/video.hpp
+index fe577096d..8bdb4955c 100644
+--- a/include/basalt/vision/video.hpp
++++ b/include/basalt/vision/video.hpp
+@@ -18,7 +18,7 @@ namespace basalt::vision {
+ 
+ struct VideoOptions {
+     double fps = 2.0;                  ///< frames sampled per second of the source
+-    int min_frames = 4, max_frames = 768;
++    int min_frames = 4, max_frames = 3600;
+     int max_tokens = 8192;             ///< merged tokens over all groups (a volume of max_tokens * 2048 pixels)
+     int min_volume = 4096;             ///< the smallest frames x height x width volume
+     int group_tokens = 4096;           ///< the most merged tokens one group may have (the encoder's sized picture)
+diff --git a/serve/service.py b/serve/service.py
+index 0570f5d61..b469765a4 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -1438,8 +1438,8 @@ class Service:
+             fps, frames = item.get("fps"), item.get("max_frames")
+             if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 0 < fps <= 60):
+                 _refuse_images(f"a video's fps must be a number above 0 and at most 60, not {fps!r}")
+-            if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 768):
+-                _refuse_images(f"a video's max_frames must be a whole number from 4 to 768, not {frames!r}")
++            if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 3600):
++                _refuse_images(f"a video's max_frames must be a whole number from 4 to 3600, not {frames!r}")
+ 
+     def _video_state_check(self) -> None:
+         """Refuse the video when the encoder process reads none (no FFmpeg found); the reason is its own."""
+diff --git a/src/vision/encoder_cuda.cu b/src/vision/encoder_cuda.cu
+index 2e3a42bfb..732ebbb19 100644
+--- a/src/vision/encoder_cuda.cu
++++ b/src/vision/encoder_cuda.cu
+@@ -771,6 +771,54 @@ struct CudaEncoder::Impl {
+         if (tap) tap("out", out.data(), out.size());
+         return true;
+     }
++
++    bool run_batch(const float* patches, int batch, Size canvas, std::vector<float>& out) {
++        if (hy4 || cls || pool) { fail("batched video encode is only supported on Qwen patch-pair projectors"); return false; }
++        if (!arena || nmax <= 0 || batch <= 0 || canvas.w <= 0 || canvas.h <= 0 || !patches) {
++            fail("batch outside the sized range");
++            return false;
++        }
++        const int gx = canvas.w / 16, gy = canvas.h / 16;
++        const int64_t n64 = (int64_t) gx * (int64_t) gy;
++        if (gx <= 0 || gy <= 0 || (gx & 1) != 0 || (gy & 1) != 0 || n64 * batch > nmax) {
++            fail("batch outside the sized range");
++            return false;
++        }
++        const int n = (int) n64, N = n * batch, m = n / 4, M = m * batch;
++        const basalt::core::OnDevice od(device);
++        StreamSyncOnFail guard{stream};
++        // `g` holds nmax * max(3*E, F) floats >= N * 4304 > N * 1536, free until layer 0.
++        CK(cudaMemcpyAsync(g, patches, (size_t) N * 1536 * sizeof(float), cudaMemcpyHostToDevice, stream));
++        if (!gemm_f32(g, wpatch2, x, N, E, 1536)) return false;
++        launch_embed_finish(x, bpatch, pos, n, gx, gy, stream, batch);
++        launch_rope_table(rope, n, gx, stream);
++        const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
++        for (int l = 0; l < layers; ++l) {
++            const Layer& y = L[l];
++            launch_layernorm(x, y.ln1w, y.ln1b, act, N, E, eps, stream);
++            if (!gemm_bf16(act, y.wqkv, g, N, 3 * E, E)) return false;
++            launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream, batch);
++            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream, batch);
++            if (!gemm_bf16(act, y.wo, g, N, E, E)) return false;
++            launch_bias_residual(x, g, y.bo, N, E, stream);
++            launch_layernorm(x, y.ln2w, y.ln2b, act, N, E, eps, stream);
++            if (!gemm_bf16(act, y.wup, g, N, F, E)) return false;
++            launch_bias_gelu(g, y.bup, act, N, F, stream);
++            if (!gemm_bf16(act, y.wdown, g, N, E, F)) return false;
++            launch_bias_residual(x, g, y.bdown, N, E, stream);
++        }
++        launch_layernorm(x, postw, postb, act, N, E, eps, stream);
++        if (!gemm_bf16(act, wm0, g, M, 4 * E, 4 * E)) return false;
++        launch_bias_gelu(g, bm0, act, M, 4 * E, stream);
++        if (!gemm_bf16(act, wm2, g, M, proj, 4 * E)) return false;
++        launch_bias_copy(g, bm2, d_out, M, proj, stream);
++        out.resize((size_t) M * proj);
++        CK(cudaMemcpyAsync(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
++        CK(cudaStreamSynchronize(stream));
++        CK(cudaGetLastError());
++        guard.ok = true;
++        return true;
++    }
+     // The class-token tower on a picture at its own size: its bytes go to the device, which cuts them into normalised bf16
+     // patch rows; the sequence is the class token and the patches in merge order; every product runs a chunk of rows.
+     bool run_cls(const Image& img, std::vector<float>& out, const TapFn& tap) {
+@@ -936,6 +984,10 @@ bool CudaEncoder::encode(const std::vector<float>& patches, Size canvas, std::ve
+     return impl_->run(patches, canvas, out, tap);
+ }
+ 
++bool CudaEncoder::encode_batch(const float* patches, int batch, Size canvas, std::vector<float>& out) {
++    return impl_->run_batch(patches, batch, canvas, out);
++}
++
+ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const TapFn& tap) {
+     if (impl_->pool) return impl_->run_pool(img, out, tap);
+     if (!impl_->cls) {
+diff --git a/src/vision/video.cpp b/src/vision/video.cpp
+index 0429df4e9..f86e2f01f 100644
+--- a/src/vision/video.cpp
++++ b/src/vision/video.cpp
+@@ -160,7 +160,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
+         const double x = std::strtod(v.c_str(), &end);
+         if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + words[i] + " is not a positive number"; return false; }
+         if (k == "fps" && x <= 60) o.fps = x;
+-        else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
++        else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 3600) o.max_frames = (int) x;
+         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
+         else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
+     }
+diff --git a/src/vision/vision_kernels.cu b/src/vision/vision_kernels.cu
+index 009c48460..10de211fa 100644
+--- a/src/vision/vision_kernels.cu
++++ b/src/vision/vision_kernels.cu
+@@ -35,18 +35,19 @@ __device__ __forceinline__ void patch_pos(int t, int gx, int& py, int& px) {
+     px = (g % per) * 2 + (r & 1);
+ }
+ 
+-__global__ void embed_finish_k(float* x, const float* bias, const float* pos, int gx, int gy) {
+-    const int t = blockIdx.x, S = 48;
++__global__ void embed_finish_k(float* x, const float* bias, const float* pos, int n, int gx, int gy) {
++    const int b = blockIdx.y, t = blockIdx.x, S = 48;
+     int py, px, x0, x1, y0, y1;
+     float dx, dy;
+     patch_pos(t, gx, py, px);
+     axis_taps(gx, px, x0, x1, dx);
+     axis_taps(gy, py, y0, y1, dy);
++    float* dst = x + ((size_t) b * n + t) * E;
+     for (int c = threadIdx.x; c < E; c += blockDim.x) {
+-        const float a = pos[((size_t) y0 * S + x0) * E + c], b = pos[((size_t) y0 * S + x1) * E + c],
++        const float a = pos[((size_t) y0 * S + x0) * E + c], b0 = pos[((size_t) y0 * S + x1) * E + c],
+                     cc = pos[((size_t) y1 * S + x0) * E + c], d = pos[((size_t) y1 * S + x1) * E + c];
+-        const float pe = a * (1 - dx) * (1 - dy) + b * dx * (1 - dy) + cc * (1 - dx) * dy + d * dx * dy;
+-        x[(size_t) t * E + c] += bias[c] + pe;
++        const float pe = a * (1 - dx) * (1 - dy) + b0 * dx * (1 - dy) + cc * (1 - dx) * dy + d * dx * dy;
++        dst[c] += bias[c] + pe;
+     }
+ }
+ 
+@@ -96,22 +97,23 @@ __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloa
+     }
+ }
+ 
+-// one block a token: the 16 x 2 x 36 rotary pairs of q and k, then v
++// one block a token (grid.y = batch): the 16 x 2 x 36 rotary pairs of q and k, then v
+ __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n) {
+-    const int t = blockIdx.x;
+-    const float* r = g + (size_t) t * 3 * E;
++    const int b = blockIdx.y, t = blockIdx.x;
++    const float* r = g + ((size_t) b * n + t) * 3 * E;
++    const size_t hb = (size_t) b * H;
+     for (int i = threadIdx.x; i < 2 * H * 36; i += blockDim.x) {
+         const int part = i / (H * 36), rem = i % (H * 36), hd = rem / 36, j = rem % 36;
+         const int base = part * E + hd * D;
+-        const float a = r[base + j] + bias[base + j], b = r[base + j + 36] + bias[base + j + 36];
++        const float a = r[base + j] + bias[base + j], bv = r[base + j + 36] + bias[base + j + 36];
+         const float c = rope[((size_t) t * 36 + j) * 2], s = rope[((size_t) t * 36 + j) * 2 + 1];
+-        __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * DP;
+-        dst[j] = __float2half_rn(a * c - b * s);
+-        dst[j + 36] = __float2half_rn(a * s + b * c);
++        __half* dst = (part == 0 ? q : k) + ((hb + hd) * n + t) * DP;
++        dst[j] = __float2half_rn(a * c - bv * s);
++        dst[j + 36] = __float2half_rn(a * s + bv * c);
+     }
+     for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
+         const int hd = i / D, d = i % D;
+-        v[((size_t) hd * n + t) * DP + d] = __float2half_rn(r[2 * E + i] + bias[2 * E + i]);
++        v[((hb + hd) * n + t) * DP + d] = __float2half_rn(r[2 * E + i] + bias[2 * E + i]);
+     }
+ }
+ 
+@@ -135,11 +137,13 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
+     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
+     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = H * HD;
+     __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
+-    const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int b = blockIdx.z, h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     const int gq = lane >> 2, tg = lane & 3;
+-    const __half* Qh = Q + (size_t) h * n * HDP;
+-    const __half* Kh = K + (size_t) h * n * HDP;
+-    const __half* Vh = V + (size_t) h * n * HDP;
++    const size_t h_idx = (size_t) b * H + h;
++    const __half* Qh = Q + h_idx * n * HDP;
++    const __half* Kh = K + h_idx * n * HDP;
++    const __half* Vh = V + h_idx * n * HDP;
++    __nv_bfloat16* Ob = O + (size_t) b * (q_end - q_begin) * OW;
+     const uint4 zero4 = make_uint4(0, 0, 0, 0);
+     for (int i = tid; i < BQ * CH; i += 128) {
+         const int r = i / CH, c = i % CH;
+@@ -242,8 +246,8 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
+ #pragma unroll
+     for (int dt = 0; dt < NT; ++dt) {
+         const int col = h * HD + dt * 8 + tg * 2;
+-        if (ra < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (ra - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
+-        if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
++        if (ra < q_end) *reinterpret_cast<__nv_bfloat162*>(&Ob[(size_t) (ra - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
++        if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&Ob[(size_t) (rb - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
+     }
+ }
+ 
+@@ -568,8 +572,9 @@ inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per
+ 
+ }  // namespace
+ 
+-void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s) {
+-    embed_finish_k<<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
++void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s,
++                         int batch) {
++    embed_finish_k<<<dim3((unsigned) n, (unsigned) batch), 128, 0, s>>>(x, bias, pos_table, n, gx, gy);
+ }
+ void launch_rope_table(float* tab, int n, int gx, cudaStream_t s) { rope_table_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx); }
+ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
+@@ -579,12 +584,12 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
+     else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+ }
+ void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
+-                         cudaStream_t s) {
+-    qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
++                         cudaStream_t s, int batch) {
++    qkv_epilogue_k<<<dim3((unsigned) n, (unsigned) batch), 256, 0, s>>>(g, bias, rope, q, k, v, n);
+ }
+ void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
+-                      int head_dim, float scale_log2, cudaStream_t s) {
+-    const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H);
++                      int head_dim, float scale_log2, cudaStream_t s, int batch) {
++    const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H, (unsigned) batch);
+     if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+     else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+ }
+diff --git a/src/vision/vision_kernels.cuh b/src/vision/vision_kernels.cuh
+index 7f0f2ef7b..3727909fd 100644
+--- a/src/vision/vision_kernels.cuh
++++ b/src/vision/vision_kernels.cuh
+@@ -13,20 +13,21 @@
+ 
+ namespace basalt::vision {
+ 
+-/// x[t] += patch bias + bilinear position embedding (48x48 table) for the patch at merge-order row t.
+-void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s);
++/// x[b*n + t] += patch bias + bilinear position embedding (48x48 table) for the patch at merge-order row t.
++void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s,
++                         int batch = 1);
+ /// tab[t][j] = (cos, sin) of the rotation of pair j (0..35) for merge-order row t.
+ void launch_rope_table(float* tab, int n, int gx, cudaStream_t s);
+ /// y[t] = (x[t] - mean) / sqrt(var + eps) * w + b, as bf16; rows of `cols` (1152 or 1024).
+ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
+                       cudaStream_t s);
+-/// g [n][3456] + bias, rotary on q and k, split into the fp16 head-major q, k, v.
++/// g [batch*n][3456] + bias, rotary on q and k, split into the fp16 [batch][16][n][DP] q, k, v.
+ void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
+-                         cudaStream_t s);
+-/// Full attention of the queries [q_begin, q_end) over all n tokens, 16 heads of `head_dim` (72 or 64): out
+-/// [q_end - q_begin][16 * head_dim] bf16 (head h at columns h * head_dim).
++                         cudaStream_t s, int batch = 1);
++/// Full attention of the queries [q_begin, q_end) over all n tokens, 16 heads of `head_dim` (72 or 64), for `batch`
++/// independent groups: out [batch][q_end - q_begin][16 * head_dim] bf16 (head h at columns h * head_dim).
+ void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
+-                      int head_dim, float scale_log2, cudaStream_t s);
++                      int head_dim, float scale_log2, cudaStream_t s, int batch = 1);
+ /// x[t][c] += g[t][c] + bias[c]
+ void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s);
+ /// y[t][c] = bf16(gelu(g[t][c] + bias[c]))
+diff --git a/tools/vision/vision.cpp b/tools/vision/vision.cpp
+index be48090da..1e730c3ec 100644
+--- a/tools/vision/vision.cpp
++++ b/tools/vision/vision.cpp
+@@ -185,11 +185,26 @@ int main(int argc, char** argv) {
+             const size_t per = (size_t) n * 4 * 1536;
+             FILE* o = std::fopen(out_path.c_str(), "wb");
+             bool ok = o != nullptr;
+-            for (int gi = 0; ok && gi < v.groups(); ++gi) {
+-                const std::vector<float> group(patches.begin() + gi * per, patches.begin() + (gi + 1) * per);
++            const int max_b = gpu ? std::max(1, geo.max_tokens / std::max(1, n)) : 1;
++            for (int gi = 0; ok && gi < v.groups(); ) {
++                const int cur_b = std::min(max_b, v.groups() - gi);
+                 const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
+-                ok = encode(group, v.canvas, out) && std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
+-                     std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
++#ifdef BASALT_VISION_CUDA
++                if (gpu && cur_b > 1) {
++                    ok = cuda.encode_batch(patches.data() + (size_t) gi * per, cur_b, v.canvas, out);
++                    for (int bi = 0; ok && bi < cur_b; ++bi) {
++                        ok = std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
++                             std::fwrite(out.data() + (size_t) bi * (size_t) n * (size_t) n_embd,
++                                         sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
++                    }
++                } else
++#endif
++                {
++                    const std::vector<float> group(patches.begin() + (size_t) gi * per, patches.begin() + (size_t) (gi + 1) * per);
++                    ok = encode(group, v.canvas, out) && std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
++                         std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
++                }
++                gi += cur_b;
+             }
+             if (o) std::fclose(o);
+             if (!ok) { std::printf("ERR the video could not be encoded to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
