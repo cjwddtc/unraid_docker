@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'basalt/**'
+      - 'templates/**'
+      - '.github/workflows/basalt_update.yml'
   workflow_dispatch: {}
   workflow_call:
     inputs:
