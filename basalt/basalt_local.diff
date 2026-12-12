@@ -13,18 +13,28 @@ index 61fd754d8..c831c7d3b 100644
      /// class-token tower as CpuEncoder::encode_padded (the picture padded to whole cells); the pooled tower takes a picture
      /// of whole cells of k x k patches and gives a row per cell, the cells in raster order.
 diff --git a/include/basalt/vision/video.hpp b/include/basalt/vision/video.hpp
-index fe577096d..8bdb4955c 100644
+index fe577096d..c486bd52a 100644
 --- a/include/basalt/vision/video.hpp
 +++ b/include/basalt/vision/video.hpp
-@@ -18,7 +18,7 @@ namespace basalt::vision {
+@@ -18,14 +18,14 @@ namespace basalt::vision {
  
  struct VideoOptions {
      double fps = 2.0;                  ///< frames sampled per second of the source
 -    int min_frames = 4, max_frames = 768;
-+    int min_frames = 4, max_frames = 3600;
++    int min_frames = 4, max_frames = 7200;
      int max_tokens = 8192;             ///< merged tokens over all groups (a volume of max_tokens * 2048 pixels)
      int min_volume = 4096;             ///< the smallest frames x height x width volume
      int group_tokens = 4096;           ///< the most merged tokens one group may have (the encoder's sized picture)
+-    double max_seconds = 600;          ///< decode guards: the source's length and frames, one decoded frame's
+-    int64_t max_source_frames = 100000;   ///< pixels, and the pixels of the sampled frames held at their canvas
++    double max_seconds = 7200;         ///< decode guards: the source's length and frames, one decoded frame's
++    int64_t max_source_frames = 500000;   ///< pixels, and the pixels of the sampled frames held at their canvas
+     int64_t max_frame_pixels = 64ll << 20;
+-    int64_t max_held_pixels = 256ll << 20;
++    int64_t max_held_pixels = 1024ll << 20;
+     int gpu = -1;                      ///< the CUDA device NVDEC decodes on; -1: decode on the CPU
+     void* cuda_context = nullptr;      ///< the caller's CUDA context on `gpu` (a CUcontext) for FFmpeg to share
+     int64_t gpu_spare = -1;            ///< device bytes NVDEC may take (-1: no limit); a larger stream decodes on the CPU
 diff --git a/serve/service.py b/serve/service.py
 index 0570f5d61..b469765a4 100644
 --- a/serve/service.py
@@ -35,8 +45,8 @@ index 0570f5d61..b469765a4 100644
                  _refuse_images(f"a video's fps must be a number above 0 and at most 60, not {fps!r}")
 -            if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 768):
 -                _refuse_images(f"a video's max_frames must be a whole number from 4 to 768, not {frames!r}")
-+            if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 3600):
-+                _refuse_images(f"a video's max_frames must be a whole number from 4 to 3600, not {frames!r}")
++            if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 7200):
++                _refuse_images(f"a video's max_frames must be a whole number from 4 to 7200, not {frames!r}")
  
      def _video_state_check(self) -> None:
          """Refuse the video when the encoder process reads none (no FFmpeg found); the reason is its own."""
@@ -119,7 +129,7 @@ index 0429df4e9..f86e2f01f 100644
          if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + words[i] + " is not a positive number"; return false; }
          if (k == "fps" && x <= 60) o.fps = x;
 -        else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
-+        else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 3600) o.max_frames = (int) x;
++        else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 7200) o.max_frames = (int) x;
          else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
          else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
      }
