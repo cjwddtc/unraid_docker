@@ -74,6 +74,9 @@ jobs:
           git checkout FETCH_HEAD
           git apply ../repo/basalt/basalt_local.diff
           git apply ../repo/basalt/basalt_loop_cvec.diff
+          if [ "${{ needs.check.outputs.source_ref }}" != "refs/heads/main" ]; then
+            git apply ../repo/basalt/basalt_pr1845_16k.diff
+          fi
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to Docker Hub

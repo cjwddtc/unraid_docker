@@ -1,0 +1,305 @@
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index f52d3fe5..48a3d5a7 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -172,6 +172,13 @@ struct ImageGrid {
+     int nx = 0, ny = 0;
+ };
+ 
++struct EmbeddedSpan {
++    int64_t at = 0;
++    const float* rows = nullptr;
++    int n_rows = 0;
++    ImageGrid grid{};
++};
++
+ /// Model-owned per-conversation state (recurrent state, KV, windows).
+ class ModelSession {
+ public:
+@@ -426,6 +433,20 @@ public:
+         (void) patches; (void) w; (void) h; (void) rows;
+         return {Status::NotImplemented, "this model reads no video"};
+     }
++    /// Batched form of encode_patches for `batch` consecutive 1536-wide video groups of the same w x h canvas.
++    virtual Result encode_patches_batch(const float* patches, int batch, int w, int h, std::vector<float>& rows) {
++        if (batch <= 0 || !patches) return {Status::Error, "empty video batch"};
++        const size_t per = (size_t) (w / 16) * (size_t) (h / 16) * 1536;
++        rows.clear();
++        std::vector<float> one, sub;
++        for (int b = 0; b < batch; ++b) {
++            sub.assign(patches + (size_t) b * per, patches + (size_t) (b + 1) * per);
++            Result r = encode_patches(sub, w, h, one);
++            if (!r.ok()) return r;
++            rows.insert(rows.end(), one.begin(), one.end());
++        }
++        return {};
++    }
+     virtual bool reads_patches() const { return false; }
+     /// A request's pictures are encoded: the encoder gives its memory back.
+     virtual void images_done() {}
+@@ -435,6 +456,11 @@ public:
+         (void) rows; (void) n_rows; (void) pos; (void) grid;
+         return {Status::NotImplemented, "this model takes no images"};
+     }
++    /// Feeds a mixed span of text tokens and embedded image/video spans in batched prefill chunks.
++    virtual Result prefill_mixed(const PrefillRequest& req, const EmbeddedSpan* spans, int n_spans) {
++        (void) req; (void) spans; (void) n_spans;
++        return {Status::NotImplemented, ""};
++    }
+ };
+ 
+ /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that
+diff --git a/serve/config.py b/serve/config.py
+index 2a7dba11..d36c7f05 100644
+--- a/serve/config.py
++++ b/serve/config.py
+@@ -593,8 +593,8 @@ def video_tokens(text: str) -> int:
+         n = int(text)
+     except ValueError:
+         raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {text!r}") from None
+-    if not 64 <= n <= 262144:
+-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {n}")
++    if not 64 <= n <= 1048576:
++        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 1048576, not {n}")
+     return n
+ 
+ 
+diff --git a/src/models/qwen4exp/serve/qfn_engine.hpp b/src/models/qwen4exp/serve/qfn_engine.hpp
+index 4597b927..448cfd42 100644
+--- a/src/models/qwen4exp/serve/qfn_engine.hpp
++++ b/src/models/qwen4exp/serve/qfn_engine.hpp
+@@ -364,7 +364,10 @@ private:
+     bool vis_attach(int64_t tokens, std::string& e);
+     void vis_detach();
+     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
++    bool vis_encode_batch(const float* patches, int batch, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
+     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
++    basalt::model::Result slot_mixed(int b, const basalt::model::PrefillRequest& req,
++                                     const basalt::model::EmbeddedSpan* spans, int n_spans);
+     int64_t vis_attached_tokens = 0;
+     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
+     int64_t chunk_full{};
+diff --git a/src/models/qwen4exp/serve/qfn_session.hpp b/src/models/qwen4exp/serve/qfn_session.hpp
+index b2f71789..e4eb3e82 100644
+--- a/src/models/qwen4exp/serve/qfn_session.hpp
++++ b/src/models/qwen4exp/serve/qfn_session.hpp
+@@ -66,8 +66,10 @@ public:
+     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                        basalt::model::ImageGrid& grid) override;
+     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
++    basalt::model::Result encode_patches_batch(const float* patches, int batch, int w, int h, std::vector<float>& rows) override;
+     void images_done() override;
+     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
++    basalt::model::Result prefill_mixed(const basalt::model::PrefillRequest& req, const basalt::model::EmbeddedSpan* spans, int n_spans) override;
+ 
+     // the engine's facts
+     basalt::model::Result probe_env(basalt::program::ProbeEnv& env) override;
+diff --git a/src/models/qwen4exp/serve/qfn_slots.cpp b/src/models/qwen4exp/serve/qfn_slots.cpp
+index 8414b4ba..671cac06 100644
+--- a/src/models/qwen4exp/serve/qfn_slots.cpp
++++ b/src/models/qwen4exp/serve/qfn_slots.cpp
+@@ -344,7 +344,9 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
+     if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
+         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
+         const size_t had = imgs.size();
+-        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
++        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) {
++            return im.start >= r.pos && !(embedding_read_ && im.start < r.pos + r.n_tokens);
++        }), imgs.end());
+         if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return 1;
+     }
+     const bool own_table = vis_rope_offset(b) != 0;
+diff --git a/src/models/qwen4exp/serve/qfn_vision.cpp b/src/models/qwen4exp/serve/qfn_vision.cpp
+index e6477490..3ea6257c 100644
+--- a/src/models/qwen4exp/serve/qfn_vision.cpp
++++ b/src/models/qwen4exp/serve/qfn_vision.cpp
+@@ -164,6 +164,38 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t
+     return {};
+ }
+ 
++Result QfnEngine::slot_mixed(int b, const basalt::model::PrefillRequest& req,
++                             const basalt::model::EmbeddedSpan* spans, int n_spans) {
++    if (mrope_host.empty()) return {Status::NotImplemented, "qwen4exp: started without --vision"};
++    if (req.n_tokens <= 0) return {};
++    if (req.pos < 0 || req.pos + req.n_tokens > o.max_context)
++        return {Status::Error, "qwen4exp: the mixed prompt passes the context"};
++    std::string e;
++    if (req.pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
++    std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
++    imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= req.pos; }), imgs.end());
++    if ((int) imgs.size() + n_spans > kVisMaxImages)
++        return {Status::Refused, "the conversation holds " + std::to_string(kVisMaxImages) + " pictures already"};
++    for (int i = 0; i < n_spans; ++i) {
++        const auto& s = spans[i];
++        imgs.push_back({(int32_t) s.at, s.n_rows, s.grid.nx, s.grid.ny});
++    }
++    if (!vis_set(b, std::move(imgs), true, e)) return {Status::Refused, e};
++    row_ptr.assign((size_t) (req.pos + req.n_tokens), nullptr);
++    for (int i = 0; i < n_spans; ++i) {
++        const auto& s = spans[i];
++        for (int j = 0; j < s.n_rows; ++j)
++            row_ptr[(size_t) (s.at + j)] = s.rows + (size_t) j * (size_t) g.n_embd;
++    }
++    sp.embd_rows = row_ptr.data();
++    embedding_read_ = true;
++    const int64_t bad = slot_read(b, req, e);
++    embedding_read_ = false;
++    sp.embd_rows = nullptr;
++    if (bad != 0) return {Status::Error, e};
++    return {};
++}
++
+ // ---- the encoder
+ 
+ // The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
+@@ -254,6 +286,33 @@ bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Si
+     return true;
+ }
+ 
++bool QfnEngine::vis_encode_batch(const float* patches, int batch, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
++    if (batch <= 0 || !patches) { e = "empty video batch"; return false; }
++    const int64_t m = std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1);
++    int sub = batch;
++    while (sub > 1 && !vis_attach(m * sub, e)) sub /= 2;
++    if (sub == 1 && !vis_attach(m, e)) return false;
++    const size_t per = (size_t) (sz.w / 16) * (size_t) (sz.h / 16) * 1536;
++    if (sub >= batch) {
++        if (!vis_enc.encode_batch(patches, batch, sz, rows)) {
++            e = "the vision encoder failed: " + vis_enc.last_error();
++            return false;
++        }
++        return true;
++    }
++    rows.clear();
++    std::vector<float> tmp;
++    for (int off = 0; off < batch; off += sub) {
++        const int cur = std::min(sub, batch - off);
++        if (!vis_enc.encode_batch(patches + (size_t) off * per, cur, sz, tmp)) {
++            e = "the vision encoder failed: " + vis_enc.last_error();
++            return false;
++        }
++        rows.insert(rows.end(), tmp.begin(), tmp.end());
++    }
++    return true;
++}
++
+ // ---- the session's side
+ 
+ bool QfnSession::reads_patches() const { return e_.o.vision_in_engine; }
+@@ -280,6 +339,12 @@ Result QfnSession::encode_patches(const std::vector<float>& patches, int w, int
+     return {};
+ }
+ 
++Result QfnSession::encode_patches_batch(const float* patches, int batch, int w, int h, std::vector<float>& rows) {
++    std::string err;
++    if (!e_.vis_encode_batch(patches, batch, basalt::vision::Size{w, h}, rows, err)) return {Status::Error, err};
++    return {};
++}
++
+ void QfnSession::images_done() { e_.vis_detach(); }
+ 
+ Result QfnSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+@@ -287,4 +352,9 @@ Result QfnSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos
+     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
+ }
+ 
++Result QfnSession::prefill_mixed(const basalt::model::PrefillRequest& req, const basalt::model::EmbeddedSpan* spans, int n_spans) {
++    reading_ = true;
++    return e_.slot_mixed(b_, req, spans, n_spans);
++}
++
+ }  // namespace basalt::models::qwen4exp::serve
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 3a3a1da9..91faac15 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -1624,6 +1624,56 @@ Flow SessionRequest::read_to(int64_t to) {
+     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
+     if (at < to) rt_.pool_yield_read(rt_.active_slot(), n - at);
+     bool after_image = false;
++    if (at < to && next_block_ < blocks_.size() && blocks_[next_block_].at < to && !rt_.batch_running()) {
++        std::vector<basalt::model::EmbeddedSpan> spans;
++        size_t nb = next_block_;
++        while (nb < blocks_.size() && blocks_[nb].at < to && blocks_[nb].at + blocks_[nb].n_rows <= to) {
++            const Block& b = blocks_[nb++];
++            if (b.at >= at) spans.push_back({b.at, b.rows.data(), b.n_rows, b.grid});
++        }
++        if (spans.size() >= 2) {
++            basalt::model::PrefillRequest pr;
++            pr.tokens = ids32.data() + at;
++            pr.n_tokens = (int) (to - at);
++            pr.pos = at;
++            pr.total_tokens = (int) (n - 1 - at);
++            pr.more = to < n - 1;
++            const int64_t base = at;
++            pr.progress = [this, base](int k) {
++                runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
++                progress_line("PP", base + k);
++                basalt::core::progress_beat();
++            };
++            pr.live = [this, base](int k) {
++                basalt::core::progress_beat();
++                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
++                if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
++                live_ms_ = ms;
++                progress_line("PL", base + k);
++            };
++            pr.stop = [this] { return runtime_.halted(); };
++            basalt::model::Result mr = rt_.session().prefill_mixed(pr, spans.data(), (int) spans.size());
++            if (mr.status != basalt::model::Status::NotImplemented) {
++                if (mr.status == basalt::model::Status::Refused) {
++                    rt_.session().end_prompt();
++                    basalt::log::warn("basalt serve", "%s", mr.message.c_str());
++                    std::printf("ERR %s\n", mr.message.c_str());
++                    return Flow::next;
++                }
++                if (!mr.ok()) {
++                    basalt::log::error("basalt serve", "%s", mr.message.c_str());
++                    std::printf("ERR %s\n", mr.message.c_str());
++                    return Flow::error;
++                }
++                if (runtime_.halted()) { cancelled = true; return Flow::quit; }
++                next_block_ = nb;
++                at = to;
++                after_image = true;
++                runtime_.pp_reached = std::max(runtime_.pp_reached, at);
++                progress_line("PP", at);
++            }
++        }
++    }
+     while (at < to) {
+         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+         after_image = image;
+@@ -1910,11 +1960,27 @@ void SessionRuntime::enc_command(const std::string& cmd) {
+                 std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                 const int we = errno;                       // the code from the failed open, taken at the failing call
+                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+-                for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+-                    const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
+-                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+-                    if (!er.ok()) fail = er.message;
+-                    else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
++                const int per_grp_tokens = std::max(1, nx * ny);
++                const int max_b = std::max(1, 3072 / per_grp_tokens);
++                for (int gi = 0; fail.empty() && gi < groups; ) {
++                    const int cur_b = std::min(max_b, groups - gi);
++                    const basalt::model::Result er = session().encode_patches_batch(
++                        patches.data() + (size_t) gi * per, cur_b, v.canvas.w, v.canvas.h, rows);
++                    if (!er.ok()) {
++                        fail = er.message;
++                    } else {
++                        const size_t group_floats = rows.size() / (size_t) cur_b;
++                        const int32_t width = (int32_t) (group_floats / (size_t) (nx * ny));
++                        const int32_t hdr[5] = {kEmbeddingsMagic, nx * ny, nx, ny, width};
++                        for (int bi = 0; bi < cur_b; ++bi) {
++                            if (std::fwrite(hdr, sizeof hdr, 1, fo) != 1 ||
++                                std::fwrite(rows.data() + (size_t) bi * group_floats, sizeof(float), group_floats, fo) != group_floats) {
++                                fail = "short write to " + opath;
++                                break;
++                            }
++                        }
++                    }
++                    gi += cur_b;
+                 }
+                 if (fo) std::fclose(fo);
+                 if (fail.empty())
