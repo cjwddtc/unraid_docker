@@ -16,7 +16,7 @@
   <Icon>https://raw.githubusercontent.com/jesdga95/basalt/main/docs/assets/basalt-format.png</Icon>
   <ExtraParams>--gpus all --tmpfs /tmp:rw,size=8g --ipc=host</ExtraParams>
   <PostArgs/>
-  <CPUset>0,2,4,6,8,10,12-17</CPUset>
+  <CPUset>0,2,4,6</CPUset>
   <DonateText/>
   <DonateLink/>
   <Requires>NVIDIA Driver (R580+) + NVIDIA Container Runtime</Requires>

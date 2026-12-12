@@ -320,3 +320,16 @@ index be48090da..1e730c3ec 100644
              }
              if (o) std::fclose(o);
              if (!ok) { std::printf("ERR the video could not be encoded to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
+diff --git a/include/basalt/kernels/cpu/pool.hpp b/include/basalt/kernels/cpu/pool.hpp
+index b860acc7..c2ab1b40 100644
+--- a/include/basalt/kernels/cpu/pool.hpp
++++ b/include/basalt/kernels/cpu/pool.hpp
+@@ -164,7 +164,7 @@ public:
+     /// `sleep_cv_`.
+     /// NOT only between requests: with most experts in VRAM many layers have no CPU work, so the workers also sleep
+     /// mid-request - which the claim protocol above must survive.
+-    static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
++    static constexpr std::chrono::milliseconds kSpinBeforeSleep{0};
+     /// A parked worker pauses, and yields its core once every this long until the next batch or the sleep: a thread
+     /// the OS queued behind it (a worker taken off this core in the middle of its task when the threads outnumber the
+     /// cores, or another program's) waits at most this long.  With nothing else runnable the yield returns at once.
