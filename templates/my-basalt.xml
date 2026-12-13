@@ -26,4 +26,5 @@
   <Config Name="Control Vectors" Target="/cvec" Default="/mnt/base/appdata/basalt/cvec" Mode="ro" Description="Directory containing Qwen4 .gguf control vector (read-only)" Type="Path" Display="always" Required="false" Mask="false">/mnt/base/appdata/basalt/cvec</Config>
   <Config Name="Loop Adapters" Target="/adapters" Default="/mnt/base/appdata/basalt/adapters" Mode="ro" Description="Directory containing Loop2 adapter checkpoint (read-only)" Type="Path" Display="always" Required="false" Mask="false">/mnt/base/appdata/basalt/adapters</Config>
   <Config Name="AI Mark Media" Target="/mnt/user/fast/ai_mark" Default="/mnt/user/fast/ai_mark" Mode="rw" Description="Optional local media path access" Type="Path" Display="advanced" Required="false" Mask="false">/mnt/user/fast/ai_mark</Config>
+  <Config Name="GPU PCIe Decode" Target="BASALT_QWEN4_GPU_PCIE_DECODE" Default="1|0" Mode="" Description="1 stages missing experts in VRAM for GPU decode on a single GPU with Qwen4-35B-A3B NVFP4. Select 0 for the original scheduler or other configurations. Apply to restart." Type="Variable" Display="always" Required="true" Mask="false">1</Config>
 </Container>
