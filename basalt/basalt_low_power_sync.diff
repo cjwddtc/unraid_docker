@@ -1,0 +1,592 @@
+diff --git a/src/models/qwen4exp/prefill/draft_kv.cpp b/src/models/qwen4exp/prefill/draft_kv.cpp
+index d75872f..9aed3af 100644
+--- a/src/models/qwen4exp/prefill/draft_kv.cpp
++++ b/src/models/qwen4exp/prefill/draft_kv.cpp
+@@ -117,12 +117,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+         for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
+         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
+         if (q8 && cudaMemcpyAsync(bnd, bh, sizeof bh, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+-            cudaStreamSynchronize(m.cs);
++            m.wait_stream(m.cs);
+             err = "prefill: the draft bounds' upload failed";
+             return false;
+         }
+         if (cudaMemcpyAsync(tok, tk.data(), (size_t) nb * 4, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+-            cudaStreamSynchronize(m.cs);
++            m.wait_stream(m.cs);
+             err = "prefill: the draft tokens' upload failed";
+             return false;
+         }
+@@ -168,7 +168,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+         }
+     }
+-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
++    if (m.wait_stream(m.cs) != cudaSuccess) {
+         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
+         return false;
+     }
+diff --git a/src/models/qwen4exp/prefill/handoff.cpp b/src/models/qwen4exp/prefill/handoff.cpp
+index 8501d15..813b205 100644
+--- a/src/models/qwen4exp/prefill/handoff.cpp
++++ b/src/models/qwen4exp/prefill/handoff.cpp
+@@ -32,7 +32,7 @@ int Prefill::Run::Chunk::finish() {
+         // The current hand-off slot was used two chunks ago.
+         float* h = m.hand[owner.hand_buf_];
+         if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+-            cudaStreamSynchronize(m.cs) != cudaSuccess) {
++            m.wait_stream(m.cs) != cudaSuccess) {
+             err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+             return -1;
+         }
+@@ -50,7 +50,7 @@ int Prefill::Run::Chunk::finish() {
+         return 0;   // the last stage reports the chunk (on_chunk)
+     }
+     if (owner.on_chunk || owner.on_stage_chunk) {
+-        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
++        if (m.wait_stream(m.cs) != cudaSuccess) {
+             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+             return -1;
+         }
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index 89972aa..bd1605e 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -33,6 +33,10 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
+ }
+ 
+ bool Prefill::Run::Chunk::layer(size_t step) {
++    if (step >= (size_t) Prefill::Impl::kLayerThrottle &&
++        m.layer_done[step % (size_t) Prefill::Impl::kLayerThrottle] != nullptr) {
++        (void) cudaEventSynchronize(m.layer_done[step % (size_t) Prefill::Impl::kLayerThrottle]);
++    }
+     step_i = step;
+     cur = &steps[step];
+     const int64_t l = cur->layer;
+@@ -186,6 +190,9 @@ bool Prefill::Run::Chunk::layer(size_t step) {
+         }
+         if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
+     }
++    if (m.layer_done[step % (size_t) Prefill::Impl::kLayerThrottle] != nullptr) {
++        (void) cudaEventRecord(m.layer_done[step % (size_t) Prefill::Impl::kLayerThrottle], m.cs);
++    }
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/prefill/lifecycle.cpp b/src/models/qwen4exp/prefill/lifecycle.cpp
+index 6c81794..b4f8596 100644
+--- a/src/models/qwen4exp/prefill/lifecycle.cpp
++++ b/src/models/qwen4exp/prefill/lifecycle.cpp
+@@ -52,6 +52,9 @@ void Prefill::release() {
+         impl_->ple_emb_host[b] = nullptr;
+     }
+     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
++    if (impl_->sync_ev) { cudaEventDestroy(impl_->sync_ev); impl_->sync_ev = nullptr; }
++    for (int i = 0; i < Prefill::Impl::kLayerThrottle; ++i)
++        if (impl_->layer_done[i]) { cudaEventDestroy(impl_->layer_done[i]); impl_->layer_done[i] = nullptr; }
+     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
+     if (impl_->cpu_x) { cudaFreeHost(impl_->cpu_x); impl_->cpu_x = nullptr; impl_->cpu_x_n = 0; }
+     if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
+@@ -113,9 +116,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+     m.borrowed = borrow != nullptr;
+     bool ok = true;
+     // one-time: events, the stager, the host buffers (for the largest chunk), the identity page table
++    if (!m.sync_ev && cudaEventCreateWithFlags(&m.sync_ev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess)
++        ok = false;
++    for (int i = 0; i < Prefill::Impl::kLayerThrottle; ++i)
++        if (!m.layer_done[i] && cudaEventCreateWithFlags(&m.layer_done[i], cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess)
++            ok = false;
+     for (int i = 0; i < RING_MAX; ++i) {
+         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+-        if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
++        if (cudaEventCreateWithFlags(&m.used[i], cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) ok = false;
+     }
+     if (!m.stager && !g.dense()) {   // (a dense model streams no expert blobs)
+         m.stager = std::make_unique<Stager>();
+@@ -152,7 +160,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+             m.ple_pageable[b].resize(T * N);          // pageable: the upload is staged before it returns
+             m.ple_emb_host[b] = m.ple_pageable[b].data();
+         }
+-        if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
++        if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess)
+             ok = false;
+         if (!m.ple_go && cudaEventCreateWithFlags(&m.ple_go, cudaEventDisableTiming) != cudaSuccess) ok = false;
+         m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index a1f51bd..86e481c 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -240,7 +240,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     // comparison against another implementation's selected cells
+     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {
+         std::vector<int32_t> ids((size_t) (T * m.cap));
+-        cudaStreamSynchronize((cudaStream_t) m.cs);
++        m.wait_stream((cudaStream_t) m.cs);
+         if (cudaMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+             if (FILE* f = std::fopen(dump, "ab")) {
+                 const int64_t head[4] = {(int64_t) qsa_index, p0, (int64_t) T, (int64_t) m.cap};
+diff --git a/src/models/qwen4exp/prefill/routing.cpp b/src/models/qwen4exp/prefill/routing.cpp
+index 290bc7f..349d82f 100644
+--- a/src/models/qwen4exp/prefill/routing.cpp
++++ b/src/models/qwen4exp/prefill/routing.cpp
+@@ -80,7 +80,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
+     // work), not the host: the watchdog's report says so (only its text changes)
+     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
+                       l, p0);
+-    cudaStreamSynchronize(m.cs);
++    m.wait_stream(m.cs);
+     core::progress_at("reading the prompt (batched): layer", l, p0);
+     if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
+         m.guess_rows.assign((size_t) m.g->n_expert, 0);
+diff --git a/src/models/qwen4exp/prefill/run.cpp b/src/models/qwen4exp/prefill/run.cpp
+index 9b1e33a..ca8cfb4 100644
+--- a/src/models/qwen4exp/prefill/run.cpp
++++ b/src/models/qwen4exp/prefill/run.cpp
+@@ -58,12 +58,12 @@ bool Prefill::Run::finish() {
+     // stage can return while later GPUs are still processing the previous chunk.
+     ss.ple_prev[0] = prev[0];
+     ss.ple_prev[1] = prev[1];
+-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
++    if (m.wait_stream(m.cs) != cudaSuccess) {
+         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+         return false;
+     }
+     // an expert copy that failed on the copy stream surfaces here, not in the next request
+-    if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
++    if (const cudaError_t cst = m.wait_stream(m.copy); cst != cudaSuccess) {
+         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
+         return false;
+     }
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+index b434182..38f0892 100644
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -17,6 +17,8 @@
+ #include "basalt/core/peer_experts.hpp"
+ #include <algorithm>
+ #include <atomic>
++#include <condition_variable>
++#include <mutex>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -99,12 +101,25 @@ struct Prefill::Run::Chunk {
+     void copy_ahead(int64_t L);
+     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
+     void wait_issued(size_t k) {
+-        while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
++        if (a_issued.load(std::memory_order_acquire) > k) return;
++        for (int sp = 0; sp < 16; ++sp) {
++            if (a_issued.load(std::memory_order_acquire) > k) return;
++        }
++        std::unique_lock<std::mutex> lk(ring_mu);
++        consumer_waiting.store(true, std::memory_order_seq_cst);
++        ring_cv.wait(lk, [&] {
++            return a_issued.load(std::memory_order_seq_cst) > k || a_stop.load(std::memory_order_seq_cst);
++        });
++        consumer_waiting.store(false, std::memory_order_relaxed);
+     }
+     void give_back(size_t upto) {
+         // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
+         (void) cudaStreamQuery(m.cs);
+-        a_consumed.store(upto, std::memory_order_release);
++        a_consumed.store(upto, std::memory_order_seq_cst);
++        if (issuer_waiting.load(std::memory_order_seq_cst)) {
++            std::lock_guard<std::mutex> lk(ring_mu);
++            ring_cv.notify_all();
++        }
+     }
+     Run& run;
+     decltype(Run::m)& m = run.m;
+@@ -159,15 +174,24 @@ struct Prefill::Run::Chunk {
+     // the compute stream has recorded that it is done with it: the same results.
+     std::atomic<size_t> a_issued{0}, a_consumed{0};
+     std::atomic<bool> a_stop{false};
++    std::mutex ring_mu;
++    std::condition_variable ring_cv;
++    std::atomic<bool> issuer_waiting{false}, consumer_waiting{false};
+     double iss_ms = 0;
+     int64_t iss_streamed = 0, iss_dma = 0;
+     struct RouteSnapshot {
+         uint32_t* counts = nullptr;   // pinned host copy, one immutable row per layer
+         cudaStream_t stream = nullptr;
++        cudaEvent_t sync_ev = nullptr;
+         std::vector<cudaEvent_t> ready;
+         std::atomic<int64_t> recorded{-1};
+         ~RouteSnapshot() {
+-            if (recorded.load() >= 0) cudaStreamSynchronize(stream);
++            if (recorded.load() >= 0) {
++                if (sync_ev && stream && cudaEventRecord(sync_ev, stream) == cudaSuccess)
++                    (void) cudaEventSynchronize(sync_ev);
++                else
++                    (void) cudaStreamSynchronize(stream);
++            }
+             for (cudaEvent_t event : ready) if (event) cudaEventDestroy(event);
+             if (counts) cudaFreeHost(counts);
+         }
+@@ -175,9 +199,20 @@ struct Prefill::Run::Chunk {
+     std::thread issuer;
+     struct IssuerJoin {
+         std::atomic<bool>* stop;
++        std::mutex* mu;
++        std::condition_variable* cv;
+         std::thread* t;
+-        ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
+-    } issuer_join{&a_stop, &issuer};
++        ~IssuerJoin() {
++            if (t->joinable()) {
++                {
++                    std::lock_guard<std::mutex> lk(*mu);
++                    stop->store(true, std::memory_order_seq_cst);
++                }
++                cv->notify_all();
++                t->join();
++            }
++        }
++    } issuer_join{&a_stop, &ring_mu, &ring_cv, &issuer};
+     const bool threaded_issue = stream_all;
+     bool peer_async = false;
+     // the next layer's routing guess assumes layers run once
+diff --git a/src/models/qwen4exp/prefill/staging.hpp b/src/models/qwen4exp/prefill/staging.hpp
+index 2e83eef..dc843ed 100644
+--- a/src/models/qwen4exp/prefill/staging.hpp
++++ b/src/models/qwen4exp/prefill/staging.hpp
+@@ -58,6 +58,9 @@ struct Stager {
+     bool quit = false;
+     std::mutex mu;
+     std::condition_variable cv;
++    std::mutex wait_mu;
++    std::condition_variable wait_cv;
++    std::atomic<int> work_waiters{0}, ready_waiters{0}, finish_waiters{0};
+     std::vector<std::thread> threads;
+     int device = -1;
+ 
+@@ -74,7 +77,7 @@ struct Stager {
+                 pageable[(size_t) i].resize(blob_bytes);
+                 buf[i] = pageable[(size_t) i].data();
+             }
+-            if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
++            if (cudaEventCreateWithFlags(&dma_done[i], cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) return false;
+         }
+         for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] { work(); });
+         return true;
+@@ -103,13 +106,29 @@ struct Stager {
+             for (;;) {
+                 active.fetch_add(1, std::memory_order_acq_rel);
+                 const int j = claim(seen);
+-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
++                if (j < 0) {
++                    if (active.fetch_sub(1, std::memory_order_acq_rel) == 1 && finish_waiters.load(std::memory_order_seq_cst) > 0) {
++                        std::lock_guard<std::mutex> wlk(wait_mu);
++                        wait_cv.notify_all();
++                    }
++                    break;
++                }
+                 const int b = j % kRing;
+-                if (j >= kRing)   // job j - kRing's DMA from this buffer is queued
+-                    while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
+-                        std::this_thread::yield();
++                if (j >= kRing && !abort.load(std::memory_order_acquire) &&
++                    issued.load(std::memory_order_acquire) <= j - kRing) {
++                    std::unique_lock<std::mutex> wlk(wait_mu);
++                    work_waiters.fetch_add(1, std::memory_order_seq_cst);
++                    wait_cv.wait(wlk, [&] {
++                        return abort.load(std::memory_order_seq_cst) ||
++                               issued.load(std::memory_order_seq_cst) > j - kRing;
++                    });
++                    work_waiters.fetch_sub(1, std::memory_order_relaxed);
++                }
+                 if (abort.load(std::memory_order_acquire)) {
+-                    active.fetch_sub(1, std::memory_order_acq_rel);
++                    if (active.fetch_sub(1, std::memory_order_acq_rel) == 1 && finish_waiters.load(std::memory_order_seq_cst) > 0) {
++                        std::lock_guard<std::mutex> wlk(wait_mu);
++                        wait_cv.notify_all();
++                    }
+                     break;
+                 }
+                 // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
+@@ -124,9 +143,16 @@ struct Stager {
+                     if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
+                     std::memcpy(buf[b], jb.src, jb.bytes);
+                 }
+-                ready[(size_t) j].store(1, std::memory_order_release);
++                ready[(size_t) j].store(1, std::memory_order_seq_cst);
++                if (ready_waiters.load(std::memory_order_seq_cst) > 0) {
++                    std::lock_guard<std::mutex> wlk(wait_mu);
++                    wait_cv.notify_all();
++                }
+                 core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
+-                active.fetch_sub(1, std::memory_order_acq_rel);
++                if (active.fetch_sub(1, std::memory_order_acq_rel) == 1 && finish_waiters.load(std::memory_order_seq_cst) > 0) {
++                    std::lock_guard<std::mutex> wlk(wait_mu);
++                    wait_cv.notify_all();
++                }
+             }
+         }
+     }
+@@ -174,19 +200,39 @@ struct Stager {
+     }
+     /// Job j's bytes, in a pinned buffer (waits for the copy).
+     const uint8_t* wait(int j) {
+-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
++        if (!ready[(size_t) j].load(std::memory_order_acquire)) {
++            std::unique_lock<std::mutex> wlk(wait_mu);
++            ready_waiters.fetch_add(1, std::memory_order_seq_cst);
++            wait_cv.wait(wlk, [&] {
++                return ready[(size_t) j].load(std::memory_order_seq_cst) != 0 || abort.load(std::memory_order_seq_cst);
++            });
++            ready_waiters.fetch_sub(1, std::memory_order_relaxed);
++        }
+         return buf[j % kRing];
+     }
+     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
+     void issued_one(int j, cudaStream_t copy) {
+         cudaEventRecord(dma_done[j % kRing], copy);
+-        issued.store(j + 1, std::memory_order_release);
++        issued.store(j + 1, std::memory_order_seq_cst);
++        if (work_waiters.load(std::memory_order_seq_cst) > 0) {
++            std::lock_guard<std::mutex> wlk(wait_mu);
++            wait_cv.notify_all();
++        }
+     }
+     /// No job is running after this (the end of a layer, or an early return in the middle of one).
+     void finish() {
+         head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
+-        abort.store(true, std::memory_order_release);
+-        while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
++        {
++            std::lock_guard<std::mutex> wlk(wait_mu);
++            abort.store(true, std::memory_order_seq_cst);
++        }
++        wait_cv.notify_all();
++        if (active.load(std::memory_order_acquire) != 0) {
++            std::unique_lock<std::mutex> wlk(wait_mu);
++            finish_waiters.fetch_add(1, std::memory_order_seq_cst);
++            wait_cv.wait(wlk, [&] { return active.load(std::memory_order_seq_cst) == 0; });
++            finish_waiters.fetch_sub(1, std::memory_order_relaxed);
++        }
+     }
+ };
+ // A stager job for the expert's blob `b`: read from the model file when that is where it lives.
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index f89d162..64716ee 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -36,6 +36,16 @@ struct Prefill::Impl {
+     int64_t hist_n = 0, hist_tokens = 0;
+     bool hist_on = false;
+     cudaStream_t cs = nullptr, copy = nullptr;
++    cudaEvent_t sync_ev = nullptr;
++    static constexpr int kLayerThrottle = 2;
++    cudaEvent_t layer_done[kLayerThrottle] = {};
++    cudaError_t wait_stream(cudaStream_t s) const {
++        if (sync_ev && s) {
++            const cudaError_t r = cudaEventRecord(sync_ev, s);
++            return r == cudaSuccess ? cudaEventSynchronize(sync_ev) : r;
++        }
++        return cudaStreamSynchronize(s);
++    }
+     Gemm gemm;
+     std::vector<void*> owned;
+     // chunk buffers
+diff --git a/src/models/qwen4exp/prefill/stream.cpp b/src/models/qwen4exp/prefill/stream.cpp
+index 72c77be..59ac345 100644
+--- a/src/models/qwen4exp/prefill/stream.cpp
++++ b/src/models/qwen4exp/prefill/stream.cpp
+@@ -39,6 +39,7 @@ bool Prefill::Run::Chunk::start_stream() {
+         !core::loop_runs(ss.loop, LB, LE)) {
+         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
+         route_snapshot.stream = cs;
++        route_snapshot.sync_ev = m.sync_ev;
+         uint32_t* counts = nullptr;
+         if (cudaMallocHost((void**) &counts, bytes) == cudaSuccess) {
+             route_snapshot.ready.resize((size_t) g.n_layers, nullptr);
+@@ -96,9 +97,15 @@ bool Prefill::Run::Chunk::start_stream() {
+             for (size_t idx = 0; idx < seq.size(); ++idx) {
+                 if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                     (void) cudaStreamQuery(m.copy);
+-                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+-                        if (a_stop.load(std::memory_order_acquire)) return;
+-                        std::this_thread::yield();
++                    if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
++                        std::unique_lock<std::mutex> lk(ring_mu);
++                        issuer_waiting.store(true, std::memory_order_seq_cst);
++                        ring_cv.wait(lk, [&] {
++                            return a_stop.load(std::memory_order_seq_cst) ||
++                                   idx < a_consumed.load(std::memory_order_seq_cst) + (size_t) m.ring;
++                        });
++                        issuer_waiting.store(false, std::memory_order_relaxed);
++                        if (a_stop.load(std::memory_order_seq_cst)) return;
+                     }
+                 }
+                 const StreamEntry& en = seq[idx];
+@@ -134,7 +141,15 @@ bool Prefill::Run::Chunk::start_stream() {
+                 m.stage_live[sl] = true;
+                 iss_ms += ms_since(th);
+                 if (!skip) ++iss_streamed;
+-                a_issued.store(idx + 1, std::memory_order_release);
++                a_issued.store(idx + 1, std::memory_order_seq_cst);
++                if (consumer_waiting.load(std::memory_order_seq_cst)) {
++                    std::lock_guard<std::mutex> lk(ring_mu);
++                    ring_cv.notify_all();
++                }
++            }
++            if (consumer_waiting.load(std::memory_order_seq_cst)) {
++                std::lock_guard<std::mutex> lk(ring_mu);
++                ring_cv.notify_all();
+             }
+         });
+     }
+diff --git a/src/program/cli/gpu.cpp b/src/program/cli/gpu.cpp
+index 43793c3..d04b00b 100644
+--- a/src/program/cli/gpu.cpp
++++ b/src/program/cli/gpu.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/program/options.hpp"
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <cuda_runtime.h>
+ #include <string>
+ 
+@@ -109,6 +110,24 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
+         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
+     }
+     // Pre-allocate the 64-byte mapped wait-abort word on each chosen card before model loading claims VRAM/pinned RAM.
++    // On a single card, prefer BlockingSync unless disabled so driver-internal waits (e.g. Prefill launch backpressure
++    // and synchronous copies) sleep instead of spinning a P-core at 100%.
++    if (gc.cards.size() == 1) {
++        const char* env_bs = std::getenv("BASALT_CUDA_BLOCKING_SYNC");
++        const bool want_bs = (env_bs == nullptr) || (env_bs[0] != '0');
++        if (want_bs) {
++            if (cudaSetDevice(gc.cards[0].device) == cudaSuccess) {
++                const cudaError_t fe = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
++                if (fe == cudaSuccess) {
++                    basalt::log::info("basalt", "gpu 0: cudaDeviceScheduleBlockingSync enabled");
++                } else {
++                    (void) cudaGetLastError();
++                }
++            } else {
++                (void) cudaGetLastError();
++            }
++        }
++    }
+     int prev = 0;
+     const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
+     if (!have_prev) (void) cudaGetLastError();
+diff --git a/src/vision/encoder_cuda.cu b/src/vision/encoder_cuda.cu
+index 732ebbb..3c5e059 100644
+--- a/src/vision/encoder_cuda.cu
++++ b/src/vision/encoder_cuda.cu
+@@ -116,7 +116,7 @@ struct CudaEncoder::Impl {
+     bool pool = false;
+     size_t o_layers = 0, layer_bytes = 0;      // the layers' first byte in the image, one layer's bytes
+     cudaStream_t copy_stream = nullptr;
+-    cudaEvent_t copied[2] = {}, done[2] = {};  // a slot's layer is in; the layer in a slot is spent
++    cudaEvent_t copied[2] = {}, done[2] = {}, sync_ev = nullptr;  // a slot's layer is in; the layer in a slot is spent
+     int K = 2;             // patches a merged (pooled) token's side
+     int tables = 0;        // rows of each position table
+     float theta = 0.f;     // the rotary base
+@@ -159,9 +159,16 @@ struct CudaEncoder::Impl {
+     };
+ 
+     void fail(const std::string& s) { err = s; }
++    cudaError_t wait_stream(cudaStream_t s) {
++        if (sync_ev && s) {
++            const cudaError_t r = cudaEventRecord(sync_ev, s);
++            return r == cudaSuccess ? cudaEventSynchronize(sync_ev) : r;
++        }
++        return cudaStreamSynchronize(s);
++    }
+     ~Impl() {
+         const basalt::core::OnDevice od(device);
+-        if (stream) (void) cudaStreamSynchronize(stream);
++        if (stream) (void) wait_stream(stream);
+         if (own) {
+             cudaFree(own);
+             own = nullptr;
+@@ -170,7 +177,7 @@ struct CudaEncoder::Impl {
+         if (blas) cublasDestroy(blas);
+         if (stream) cudaStreamDestroy(stream);
+         if (copy_stream) cudaStreamDestroy(copy_stream);
+-        for (cudaEvent_t ev : {copied[0], copied[1], done[0], done[1]})
++        for (cudaEvent_t ev : {copied[0], copied[1], done[0], done[1], sync_ev})
+             if (ev) cudaEventDestroy(ev);
+     }
+     // the weight bytes the device region holds: the pooled tower's head and two layer slots, else the whole image
+@@ -240,11 +247,12 @@ struct CudaEncoder::Impl {
+             cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) != cudaSuccess ||
+             cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) != cudaSuccess ||
+             cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming) != cudaSuccess ||
+-            cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) != cudaSuccess) {
++            cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&sync_ev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+             if (blas) { cublasDestroy(blas); blas = nullptr; }
+             if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+             if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+-            for (cudaEvent_t* ev : {&copied[0], &copied[1], &done[0], &done[1]})
++            for (cudaEvent_t* ev : {&copied[0], &copied[1], &done[0], &done[1], &sync_ev})
+                 if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
+             (void) cudaGetLastError();
+             e = "cannot create the encoder's stream and product handle";
+@@ -650,14 +658,14 @@ struct CudaEncoder::Impl {
+             CK(cudaMemsetAsync(kh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
+             CK(cudaMemsetAsync(vh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
+         }
+-        CK(cudaStreamSynchronize(stream));
++        CK(wait_stream(stream));
+         guard.ok = true;
+         return true;
+     }
+ 
+     void detach() {
+         const basalt::core::OnDevice od(device);
+-        if (stream) cudaStreamSynchronize(stream);
++        if (stream) (void) wait_stream(stream);
+         arena = nullptr;
+         arena_size = 0;
+         nmax = 0;
+@@ -764,8 +772,9 @@ struct CudaEncoder::Impl {
+         if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
+         else launch_bias_copy(g, bm2, d_out, m, proj, stream);
+         out.resize((size_t) out_rows * proj);
++        CK(wait_stream(stream));
+         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
+-        CK(cudaStreamSynchronize(stream));
++        CK(wait_stream(stream));
+         CK(cudaGetLastError());
+         guard.ok = true;
+         if (tap) tap("out", out.data(), out.size());
+@@ -813,8 +822,9 @@ struct CudaEncoder::Impl {
+         if (!gemm_bf16(act, wm2, g, M, proj, 4 * E)) return false;
+         launch_bias_copy(g, bm2, d_out, M, proj, stream);
+         out.resize((size_t) M * proj);
++        CK(wait_stream(stream));
+         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+-        CK(cudaStreamSynchronize(stream));
++        CK(wait_stream(stream));
+         CK(cudaGetLastError());
+         guard.ok = true;
+         return true;
+@@ -891,8 +901,9 @@ struct CudaEncoder::Impl {
+             if (!gemm_bf16(act, wm2, d_out + (size_t) c0 * proj, c, proj, 4 * E)) return false;
+         }
+         out.resize((size_t) m * proj);
++        CK(wait_stream(stream));
+         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
+-        CK(cudaStreamSynchronize(stream));
++        CK(wait_stream(stream));
+         CK(cudaGetLastError());
+         guard.ok = true;
+         if (tap) tap("out", out.data(), out.size());
+@@ -962,8 +973,9 @@ struct CudaEncoder::Impl {
+         if (!host_tap("pooled", act, (size_t) m * E, true)) return false;
+         if (!gemm_bf16(act, wm2, d_out, m, proj, E)) return false;
+         out.resize((size_t) m * proj);
++        CK(wait_stream(stream));
+         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
+-        CK(cudaStreamSynchronize(stream));
++        CK(wait_stream(stream));
+         CK(cudaGetLastError());
+         guard.ok = true;
+         if (tap) tap("out", out.data(), out.size());

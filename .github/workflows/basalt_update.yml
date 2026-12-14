@@ -78,6 +78,7 @@ jobs:
             git apply ../repo/basalt/basalt_pr1845_16k.diff
           fi
           git apply ../repo/basalt/basalt_gpu_pcie.diff
+          git apply ../repo/basalt/basalt_low_power_sync.diff
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to Docker Hub
