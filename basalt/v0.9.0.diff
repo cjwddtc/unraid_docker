@@ -1,0 +1,238 @@
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index 847620326..bfba53695 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 6387bfa3a0ead67f7794e344e5fb75a01fd78b2e78bed4dcefbecf36e072e454
++// table sha256 67d8b1959f7da160884bdfcf3b77c79f86ae1d54954ef3688e2aeddfce946a34
+ // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -83,6 +83,8 @@ BASALT_FLAG(kv, "--kv", String, false, false, 0x2ff, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG_COMMAND(list_flags, "--list-flags")
++BASALT_FLAG(loop_adapter, "--loop-adapter", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(loop_passes, "--loop-passes", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x3ff, 0, "", "", "basalt")
+diff --git a/src/models/qwen4exp/load/sessions.cpp b/src/models/qwen4exp/load/sessions.cpp
+index d6c57e6df..c87edb1f3 100644
+--- a/src/models/qwen4exp/load/sessions.cpp
++++ b/src/models/qwen4exp/load/sessions.cpp
+@@ -8,6 +8,8 @@
+ #include "context.hpp"
+ #include "split_budget.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
++#include "basalt/models/qwen4exp/loop_hooks.hpp"
++#include "basalt/models/qwen4exp/decode/session.hpp"
+ 
+ #include <cstdio>
+ 
+@@ -53,6 +55,7 @@ int64_t elastic_kv_floor(Context& context) {
+ 
+ int sessions(Context& context) {
+     auto& o = *context.o;
++    const basalt::model::loop::Adapter* const loop = context.loop;
+     auto& srcs = *context.srcs;
+     auto& model_file = *context.model_file;
+     auto& pack_files = *context.pack_files;
+@@ -230,8 +233,8 @@ int sessions(Context& context) {
+             const basalt::core::OnDevice on_k(dev);
+             size_t fb = 0, tb = 0;
+             if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) continue;
+-            const uint64_t solo_b = basalt::core::session_bytes(g, o.max_context, K, lo, hi);
+-            const uint64_t slot_b = basalt::core::slot_state_bytes(g, o.max_context, lo, hi);
++            const uint64_t solo_b = basalt::core::session_bytes(g, o.max_context, K, lo, hi, loop);
++            const uint64_t slot_b = basalt::core::slot_state_bytes(g, o.max_context, lo, hi, loop);
+             if (solo_b + slot_b > (uint64_t) fb) {
+                 basalt::log::warn("basalt generate", "split: a slot of the whole context does not fit beside one "
+                                      "conversation on CUDA%d (%lld > %lld MiB): serving one conversation, no batch slots",
+@@ -286,12 +289,12 @@ int sessions(Context& context) {
+     {
+         const basalt::core::OnDevice on0(0);
+         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
++        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0, loop)) != cudaSuccess) {
+             basalt::log::error("basalt generate", "session state allocation failed");
+             return 1;
+         }
+-        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
+-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
++        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0, loop);
++        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, loop) == 0) {
+             basalt::log::error("basalt generate", "session_init failed");
+             return 1;
+         }
+@@ -322,14 +325,14 @@ int sessions(Context& context) {
+         GpuStage& st = *stages[i];
+         const basalt::core::OnDevice on(st.dev);
+         void* sbuf_s = nullptr;
+-        if (cudaMalloc(&sbuf_s, basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
+-            basalt::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
++        if (cudaMalloc(&sbuf_s, basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le, loop)) != cudaSuccess ||
++            basalt::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le, loop) == 0) {
+             if (sbuf_s != nullptr) cudaFree(sbuf_s);
+             basalt::log::error("basalt generate", "layer split, CUDA%d: the session state failed", st.dev);
+             return 1;
+         }
+         basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
+-                                       basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
++                                       basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le, loop), o.max_context);
+         const bool last = i + 1 == stages.size();
+         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
+         if (wo_s == nullptr ||
+@@ -440,10 +443,11 @@ int sessions(Context& context) {
+                 if (o.serve) {
+                     spc.verify_arena = stage_vocab > 0 ? basalt::core::Verifier::arena_bytes(
+                         g, stage_head != nullptr ? &stage_form : nullptr, stage_vocab, stage_ss.k,
+-                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
++                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows, multi_gpu ? nullptr : loop,
++                        !multi_gpu && basalt::core::Verifier::gpu_pcie_requested()) : 0;
+                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
+                     if (slot_windows)
+-                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
++                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows, stage_ss.loop);
+                     spc.start_runtime = serve::kStartRuntimeBytes;
+                     if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
+                     spc.prompt_own = own_pf_b;
+@@ -473,8 +477,8 @@ int sessions(Context& context) {
+             for (int b = 0; b < fit; ++b) {
+                 // a slot past the first keeps only the state a sequence has (the scratch a window runs on is the verifier's)
+                 const uint64_t bytes = b == 0 && slot0_shared
+-                                           ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
+-                                           : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
++                                           ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi, loop)
++                                           : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi, loop);
+                 if (b == 0 && slot0_shared) {
+                     bslot_ss[k].push_back(SlotSession(&stage_ss, SlotDelete{false}));
+                     basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is %s session (%.2f GiB)", dev,
+@@ -514,7 +518,7 @@ int sessions(Context& context) {
+                 SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
+                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
+                 if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
+-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
++                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi, loop) == 0) {
+                     cudaGetLastError();
+                     basalt::core::qsa_set_kv_lazy(false);
+                     if (lazy != nullptr) delete lazy;
+@@ -568,7 +572,8 @@ int sessions(Context& context) {
+                     const SlotSession& u = bslot_ss[k][(size_t) b];
+                     const uint64_t sb = u.get_deleter().arena != nullptr ? 0
+                         : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
+-                                                         k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
++                                                         k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le, loop);
++
+                     basalt::core::LoadProgress::kv(
+                         basalt::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
+                         sb + basalt::core::session_kv_mapped_bytes(*u), slot_cap[(size_t) b], "slot");
+@@ -578,9 +583,9 @@ int sessions(Context& context) {
+             // were first carved when a later stage ran out)
+             uint64_t kept = 0;
+             for (int b = slot0_shared ? 1 : 0; b < o.batch; ++b)
+-                kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
++                kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1, loop);
+             slot_kv_cuda0 = kept;
+-            const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
++            const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1, loop);
+             basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
+                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
+                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
+diff --git a/src/program/serve/session_swap.cpp b/src/program/serve/session_swap.cpp
+index 5761b4abd..e20555cbe 100644
+--- a/src/program/serve/session_swap.cpp
++++ b/src/program/serve/session_swap.cpp
+@@ -1,5 +1,6 @@
+ // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
+ // batch window, and the image encoder's commands.
++#include <span>
+ #include "session_runtime.hpp"
+ 
+ #include <cctype>
+@@ -217,7 +218,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
+     }
+     session().images_begin(holds);
+     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+-    const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
++    const auto write_record = [&](std::FILE* fo, std::span<const float> rows, int n, basalt::model::ImageGrid grid) {
+         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
+         const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
+         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
+@@ -244,11 +245,24 @@ void SessionRuntime::enc_command(const std::string& cmd) {
+                 std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                 const int we = errno;                       // the code from the failed open, taken at the failing call
+                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+-                for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+-                    const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
+-                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+-                    if (!er.ok()) fail = er.message;
+-                    else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
++                const int per_group = std::max(1, nx * ny);
++                const int max_batch = std::max(1, 3072 / per_group);
++                for (int gi = 0; fail.empty() && gi < groups; gi += max_batch) {
++                    const int count = std::min(max_batch, groups - gi);
++                    const auto er = session().encode_patches_batch(patches.data() + (size_t) gi * per,
++                                                                   count, v.canvas.w, v.canvas.h, rows);
++                    if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
++                    else if (rows.empty() || rows.size() % ((size_t) count * per_group) != 0)
++                        fail = "invalid video embedding count";
++                    else {
++                        const size_t stride = rows.size() / count;
++                        for (int j = 0; j < count; ++j)
++                            if (!write_record(fo, std::span<const float>(rows).subspan((size_t) j * stride, stride),
++                                              per_group, {nx, ny})) {
++                                fail = "short write to " + opath;
++                                break;
++                            }
++                    }
+                 }
+                 if (fo) std::fclose(fo);
+                 if (fail.empty())
+diff --git a/tests/model/adapter_builtin_test.cpp b/tests/model/adapter_builtin_test.cpp
+index d619a8f28..fcb82c044 100644
+--- a/tests/model/adapter_builtin_test.cpp
++++ b/tests/model/adapter_builtin_test.cpp
+@@ -13,6 +13,10 @@
+ #include "basalt/program/grammar/grammar.hpp"
+ #include "basalt/program/grammar/schema.hpp"
+ #include "basalt/program/grammar/tool_form.hpp"
++#ifdef BASALT_MODEL_QWEN4EXP
++#include "../../src/models/qwen4exp/cli/options.hpp"
++#include "basalt/models/qwen4exp/options.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -168,6 +172,21 @@ int main(int argc, char** argv) {
+         o->mtp_max_t = 4;
+         check(q->planned_spec(*o) == 6, "qwen4exp keeps --spec with a separate MTP cap");
+ 
++
++#ifdef BASALT_MODEL_QWEN4EXP
++        models::qwen4exp::Options loop;
++        loop.serve = true;
++        loop.loop.adapter = "adapter.safetensors";
++        loop.loop.passes = 3;
++        check(!q->finish_flags(loop) && loop.batch == 1 &&
++                  !models::qwen4exp::cli::validate_generation_options(loop, false),
++              "looped serving accepts the implicit single slot");
++        loop.loop.passes = 2;
++        loop.cvec_files.push_back({"control.gguf", 0.7f});
++        check(!models::qwen4exp::cli::validate_generation_options(loop, false), "Loop2 accepts a control vector");
++        loop.batch = 2;
++        check(!models::qwen4exp::cli::validate_generation_options(loop, false), "looped serving takes parallel slots");
++#endif
+         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
+         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
+         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&
+@@ -309,7 +328,7 @@ int main(int argc, char** argv) {
+         const std::map<std::string, std::string> doc_arch = {
+             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
+             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
+-            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}};
++            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}};
+         const auto trim = [](std::string t) {
+             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
+             return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);

@@ -9,7 +9,12 @@ on:
     paths:
       - 'basalt/**'
       - '.github/workflows/basalt_update.yml'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      basalt_models:
+        description: 'CMake BASALT_MODELS value (default: qwen4exp)'
+        required: false
+        default: 'qwen4exp'
 
 jobs:
   check:
@@ -20,23 +25,24 @@ jobs:
       should_build: ${{ steps.check.outputs.should_build }}
       upstream_sha: ${{ steps.check.outputs.upstream_sha }}
       source_ref: ${{ steps.check.outputs.source_ref }}
+      basalt_models: ${{ steps.check.outputs.basalt_models }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
-      - name: Check upstream jesdga95/basalt (PR #1845 Loop2 until merged into main)
+      - name: Check pinned upstream jesdga95/basalt v0.9.0
         id: check
         run: |
-          PR_MERGED=$(curl -sf https://api.github.com/repos/jesdga95/basalt/pulls/1845 \
-            | python3 -c "import sys,json; print('true' if json.load(sys.stdin).get('merged') else 'false')" 2>/dev/null || echo "false")
-          if [ "${PR_MERGED}" = "true" ]; then
-            SOURCE_REF="refs/heads/main"
-          else
-            SOURCE_REF="refs/pull/1845/head"
+          SOURCE_REF="refs/tags/v0.9.0"
+          # Resolve annotated tag to its peeled commit SHA.
+          UPSTREAM_SHA=$(git ls-remote https://github.com/jesdga95/basalt.git "${SOURCE_REF}^{}" | awk '{print $1}')
+          if [ -z "${UPSTREAM_SHA}" ]; then
+            UPSTREAM_SHA=$(git ls-remote https://github.com/jesdga95/basalt.git "${SOURCE_REF}" | awk '{print $1}')
           fi
-          UPSTREAM_SHA=$(git ls-remote https://github.com/jesdga95/basalt.git "${SOURCE_REF}" | awk '{print $1}')
-          CURRENT_SHA=$(cat basalt/upstream.sha 2>/dev/null || echo "")
+          CURRENT_SHA=$(tr -d '[:space:]' < basalt/upstream.sha 2>/dev/null || echo "")
+          BASALT_MODELS="${{ github.event.inputs.basalt_models || 'qwen4exp' }}"
           echo "source_ref=${SOURCE_REF}" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "basalt_models=${BASALT_MODELS}" >> "$GITHUB_OUTPUT"
           if [ "${UPSTREAM_SHA}" != "${CURRENT_SHA}" ]; then
             echo "${UPSTREAM_SHA}" > basalt/upstream.sha
             git config user.name github-actions
@@ -64,21 +70,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: repo
-      - name: Clone Basalt and apply local patches including optional GPU PCIe decode
+      - name: Clone Basalt v0.9.0 and apply verified Loop2 + local patches
         run: |
           mkdir -p basalt-src
           cd basalt-src
           git init
           git remote add origin https://github.com/jesdga95/basalt.git
           git fetch --depth 1 origin "${{ needs.check.outputs.source_ref }}"
-          git checkout FETCH_HEAD
-          git apply ../repo/basalt/basalt_local.diff
-          git apply ../repo/basalt/basalt_loop_cvec.diff
-          if [ "${{ needs.check.outputs.source_ref }}" != "refs/heads/main" ]; then
-            git apply ../repo/basalt/basalt_pr1845_16k.diff
-          fi
-          git apply ../repo/basalt/basalt_gpu_pcie.diff
-          git apply ../repo/basalt/basalt_low_power_sync.diff
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${{ needs.check.outputs.upstream_sha }}"
+          git apply --index --whitespace=error-all ../repo/basalt/common.diff ../repo/basalt/v0.9.0.diff
+          git diff --cached --check
+          test "$(git write-tree)" = "81b891fa69703a3232c4764de5a573834f61fb55"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to Docker Hub
@@ -93,8 +96,9 @@ jobs:
           file: ./basalt-src/Dockerfile
           push: true
           build-args: |
-            BASALT_MODELS=all
+            BASALT_MODELS=${{ needs.check.outputs.basalt_models }}
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/basalt:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/basalt:v0.9.0-loop2
             ${{ secrets.DOCKERHUB_USERNAME }}/basalt:${{ needs.check.outputs.upstream_sha }}
             ${{ secrets.DOCKERHUB_USERNAME }}/basalt:build-${{ github.sha }}
