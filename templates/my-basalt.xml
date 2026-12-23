@@ -11,7 +11,7 @@
   <Project>https://github.com/jesdga95/basalt</Project>
   <Overview>Basalt local inference server (CUDA 13, Blackwell sm_120, UID 1000:1000) built from unmodified jesdga95/basalt v0.11.0 (mistral5;qwen4exp), configured via /data/basalt_config.json (Mistral 5 Nano Heretic MXFP4, 256K int8 KV, 16 GiB RAM conversation cache, 6 pure P-cores).</Overview>
   <Category>AI: Tools:</Category>
-  <WebUI>http://[IP]:[PORT:18089]/</WebUI>
+  <WebUI>http://[IP]:[PORT:18099]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/cjwddtc/unraid_docker/main/templates/my-basalt.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/jesdga95/basalt/main/docs/assets/basalt-format.png</Icon>
   <ExtraParams>--gpus all --tmpfs /tmp:rw,size=8g --ipc=host --ulimit memlock=-1:-1 --log-opt max-size=20m --log-opt max-file=2</ExtraParams>
@@ -20,7 +20,7 @@
   <DonateText/>
   <DonateLink/>
   <Requires>NVIDIA Driver (R580+) + NVIDIA Container Runtime</Requires>
-  <Config Name="WebUI / API Port" Target="18089" Default="18089" Mode="tcp" Description="Basalt WebUI and OpenAI/Anthropic-compatible API port" Type="Port" Display="always" Required="true" Mask="false">18089</Config>
+  <Config Name="WebUI / API Port" Target="18099" Default="18099" Mode="tcp" Description="Basalt WebUI and OpenAI/Anthropic-compatible API port" Type="Port" Display="always" Required="true" Mask="false">18099</Config>
   <Config Name="Data / Config" Target="/data" Default="/mnt/cache/appdata/basalt/data_official" Mode="rw" Description="Holds basalt_config.json and engine metadata (must be writable by UID 1000:1000)" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/basalt/data_official</Config>
   <Config Name="Models" Target="/models" Default="/mnt/cache/fast/basalt_m5_test" Mode="ro" Description="Directory containing .basalt model packs (read-only)" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/fast/basalt_m5_test</Config>
 </Container>
