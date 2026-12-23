@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       basalt_models:
-        description: 'CMake BASALT_MODELS value (default: qwen4exp)'
+        description: 'CMake BASALT_MODELS value (default: mistral5;qwen4exp)'
         required: false
-        default: 'qwen4exp'
+        default: 'mistral5;qwen4exp'
 
 jobs:
   check:
@@ -29,17 +29,17 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
-      - name: Check pinned upstream jesdga95/basalt v0.9.0
+      - name: Check pinned upstream jesdga95/basalt v0.11.0
         id: check
         run: |
-          SOURCE_REF="refs/tags/v0.9.0"
+          SOURCE_REF="refs/tags/v0.11.0"
           # Resolve annotated tag to its peeled commit SHA.
           UPSTREAM_SHA=$(git ls-remote https://github.com/jesdga95/basalt.git "${SOURCE_REF}^{}" | awk '{print $1}')
           if [ -z "${UPSTREAM_SHA}" ]; then
             UPSTREAM_SHA=$(git ls-remote https://github.com/jesdga95/basalt.git "${SOURCE_REF}" | awk '{print $1}')
           fi
           CURRENT_SHA=$(tr -d '[:space:]' < basalt/upstream.sha 2>/dev/null || echo "")
-          BASALT_MODELS="${{ github.event.inputs.basalt_models || 'qwen4exp' }}"
+          BASALT_MODELS="${{ github.event.inputs.basalt_models || 'mistral5;qwen4exp' }}"
           echo "source_ref=${SOURCE_REF}" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
           echo "basalt_models=${BASALT_MODELS}" >> "$GITHUB_OUTPUT"
@@ -66,11 +66,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - name: Checkout patches
-        uses: actions/checkout@v4
-        with:
-          path: repo
-      - name: Clone Basalt v0.9.0 and apply verified Loop2 + local patches
+      - name: Clone official Basalt v0.11.0
         run: |
           mkdir -p basalt-src
           cd basalt-src
@@ -79,9 +75,6 @@ jobs:
           git fetch --depth 1 origin "${{ needs.check.outputs.source_ref }}"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "${{ needs.check.outputs.upstream_sha }}"
-          git apply --index --whitespace=error-all ../repo/basalt/common.diff ../repo/basalt/v0.9.0.diff
-          git diff --cached --check
-          test "$(git write-tree)" = "81b891fa69703a3232c4764de5a573834f61fb55"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to Docker Hub
@@ -99,6 +92,6 @@ jobs:
             BASALT_MODELS=${{ needs.check.outputs.basalt_models }}
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/basalt:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/basalt:v0.9.0-loop2
+            ${{ secrets.DOCKERHUB_USERNAME }}/basalt:v0.11.0
             ${{ secrets.DOCKERHUB_USERNAME }}/basalt:${{ needs.check.outputs.upstream_sha }}
             ${{ secrets.DOCKERHUB_USERNAME }}/basalt:build-${{ github.sha }}

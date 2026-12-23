@@ -9,22 +9,18 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/jesdga95/basalt/issues</Support>
   <Project>https://github.com/jesdga95/basalt</Project>
-  <Overview>Basalt local inference server (CUDA 13, Blackwell sm_120, UID 1000:1000) built from jesdga95/basalt v0.9.0 with verified Loop2 (PR #2534 port + QSA SlotsArena fix) + cvec unlock/order fix + Batched ViT + 7200s/7200f + low-power sync + GPU PCIe decode patches, Qwen4-35B-A3B-NVFP4 512K context via /data/basalt_config.json.</Overview>
+  <Overview>Basalt local inference server (CUDA 13, Blackwell sm_120, UID 1000:1000) built from unmodified jesdga95/basalt v0.11.0 (mistral5;qwen4exp), configured via /data/basalt_config.json (Mistral 5 Nano Heretic MXFP4, 256K int8 KV, 16 GiB RAM conversation cache, 6 pure P-cores).</Overview>
   <Category>AI: Tools:</Category>
   <WebUI>http://[IP]:[PORT:18089]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/cjwddtc/unraid_docker/main/templates/my-basalt.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/jesdga95/basalt/main/docs/assets/basalt-format.png</Icon>
-  <ExtraParams>--gpus all --tmpfs /tmp:rw,size=8g --ipc=host --log-opt max-size=20m --log-opt max-file=2</ExtraParams>
+  <ExtraParams>--gpus all --tmpfs /tmp:rw,size=8g --ipc=host --ulimit memlock=-1:-1 --log-opt max-size=20m --log-opt max-file=2</ExtraParams>
   <PostArgs/>
-  <CPUset>0,2,4,6</CPUset>
+  <CPUset>0,2,4,6,8,10</CPUset>
   <DonateText/>
   <DonateLink/>
   <Requires>NVIDIA Driver (R580+) + NVIDIA Container Runtime</Requires>
-  <Config Name="WebUI / API Port" Target="18089" Default="18089" Mode="tcp" Description="Basalt WebUI and OpenAI-compatible API port" Type="Port" Display="always" Required="true" Mask="false">18089</Config>
-  <Config Name="Data / Config" Target="/data" Default="/mnt/base/appdata/basalt/data_v090" Mode="rw" Description="Holds basalt_config.json and engine metadata (must be writable by UID 1000:1000; disk conversation cache disabled)" Type="Path" Display="always" Required="true" Mask="false">/mnt/base/appdata/basalt/data_v090</Config>
-  <Config Name="Models" Target="/models" Default="/mnt/base/appdata/basalt/models" Mode="ro" Description="Directory containing Qwen4-35B-A3B-NVFP4.basalt (read-only)" Type="Path" Display="always" Required="true" Mask="false">/mnt/base/appdata/basalt/models</Config>
-  <Config Name="Control Vectors" Target="/cvec" Default="/mnt/base/appdata/basalt/cvec" Mode="ro" Description="Directory containing Qwen4 .gguf control vector (read-only)" Type="Path" Display="always" Required="false" Mask="false">/mnt/base/appdata/basalt/cvec</Config>
-  <Config Name="Loop Adapters" Target="/adapters" Default="/mnt/base/appdata/basalt/adapters" Mode="ro" Description="Directory containing Loop2 adapter checkpoint (read-only)" Type="Path" Display="always" Required="false" Mask="false">/mnt/base/appdata/basalt/adapters</Config>
-  <Config Name="AI Mark Media" Target="/mnt/user/fast/ai_mark" Default="/mnt/user/fast/ai_mark" Mode="rw" Description="Optional local media path access" Type="Path" Display="advanced" Required="false" Mask="false">/mnt/user/fast/ai_mark</Config>
-  <Config Name="GPU PCIe Decode" Target="BASALT_QWEN4_GPU_PCIE_DECODE" Default="1|0" Mode="" Description="1 stages missing experts in VRAM for GPU decode on a single GPU with Qwen4-35B-A3B NVFP4. Select 0 for the original scheduler or other configurations. Apply to restart." Type="Variable" Display="always" Required="true" Mask="false">1</Config>
+  <Config Name="WebUI / API Port" Target="18089" Default="18089" Mode="tcp" Description="Basalt WebUI and OpenAI/Anthropic-compatible API port" Type="Port" Display="always" Required="true" Mask="false">18089</Config>
+  <Config Name="Data / Config" Target="/data" Default="/mnt/cache/appdata/basalt/data_official" Mode="rw" Description="Holds basalt_config.json and engine metadata (must be writable by UID 1000:1000)" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/basalt/data_official</Config>
+  <Config Name="Models" Target="/models" Default="/mnt/cache/fast/basalt_m5_test" Mode="ro" Description="Directory containing .basalt model packs (read-only)" Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/fast/basalt_m5_test</Config>
 </Container>
